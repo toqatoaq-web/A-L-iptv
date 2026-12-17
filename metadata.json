@@ -1,0 +1,6 @@
+{
+  "name": "نوفا ستريم IPTV",
+  "description": "منصة بث تلفزيوني ومكتبة أفلام ومسلسلات (PWA) تدعم Xtream Codes وقوائم M3U بالتخزين المحلي السريع بدون استهلاك باندويث الخادم.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

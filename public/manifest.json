@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "نوفا ستريم IPTV — البث المباشر والأفلام",
+  "short_name": "NovaStream",
+  "description": "مشغل IPTV فائق السرعة بتخزين محلي وتوافق كامل مع Xtream Codes و M3U.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "dir": "rtl",
+  "lang": "ar",
+  "background_color": "#060A12",
+  "theme_color": "#060A12",
+  "categories": ["entertainment", "video"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
