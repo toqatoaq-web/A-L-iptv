@@ -9,6 +9,7 @@ import {
   UserCheck,
   Tv2,
   Settings,
+  Grid2x2,
 } from 'lucide-react';
 import type { AccountRecord, AppRoute } from '../types/iptv';
 import { useArabicClock } from '../hooks/useArabicClock';
@@ -91,6 +92,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
     live: 'البث المباشر',
     movies: 'الأفلام',
     series: 'المسلسلات',
+    multiview: 'تعدد الشاشات',
     settings: 'الإعدادات',
   };
 
@@ -255,6 +257,21 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Multi-View Quick Trigger */}
+            <button
+              type="button"
+              onClick={() => onNavigate('multiview')}
+              className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center transition-colors cursor-pointer ${
+                route === 'multiview'
+                  ? 'bg-sky-500 text-slate-950 border-sky-400'
+                  : 'bg-slate-900/90 hover:bg-slate-800/90 border-slate-700/70 text-slate-200 hover:text-sky-300'
+              }`}
+              aria-label="تعدد الشاشات"
+              title="البث متعدد الشاشات (Multi-View)"
+            >
+              <Grid2x2 className="w-4 h-4" />
+            </button>
 
             {/* Global Search Trigger */}
             <button

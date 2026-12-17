@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   UserPlus,
   RefreshCw,
@@ -11,22 +11,49 @@ import {
   Database,
   ShieldCheck,
   Upload,
+  Download,
   Globe,
   History,
   Radio,
   Play,
   Pause,
   Plus,
+  Zap,
+  Shield,
+  Layers,
+  Eye,
+  EyeOff,
+  Lock,
+  Unlock,
+  ArrowUp,
+  ArrowDown,
+  CalendarClock,
+  KeyRound,
+  FolderKanban,
 } from 'lucide-react';
-import type { AccountRecord, AccountType, AppSettings, RadioStation } from '../types/iptv';
+import type {
+  AccountRecord,
+  AccountType,
+  AppSettings,
+  CategoryPreference,
+  RadioStation,
+} from '../types/iptv';
 import { getAccountExpiryInfo } from '../utils/dateUtils';
 import { syncM3uAccount, syncXtreamAccount } from '../services/iptvService';
+import { syncAccountXmltvEpg } from '../services/epgService';
 import { iptvDb } from '../db/indexedDb';
 import { useRadioPlayer } from '../context/RadioPlayerContext';
+import {
+  decryptBackupEnvelope,
+  encryptBackupPayload,
+  hashPinCode,
+  maskSecretString,
+} from '../utils/cryptoBackup';
 
 interface SettingsScreenProps {
   accounts: AccountRecord[];
   settings: AppSettings;
+  allCategories: string[];
   focusSection?: 'accounts' | 'radio' | null;
   onClearFocusSection?: () => void;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
@@ -42,11 +69,13 @@ interface StorageStats {
   seriesCount: number;
   historyCount: number;
   favoritesCount: number;
+  epgCount: number;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   accounts,
   settings,
+  allCategories,
   focusSection,
   onClearFocusSection,
   onUpdateSettings,
@@ -73,6 +102,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [password, setPassword] = useState('');
   const [m3uUrl, setM3uUrl] = useState('');
   const [m3uExpiryInput, setM3uExpiryInput] = useState('');
+  const [epgUrlInput, setEpgUrlInput] = useState('');
+  const [customUserAgent, setCustomUserAgent] = useState('');
+  const [customReferer, setCustomReferer] = useState('');
   const [uploadedFileContent, setUploadedFileContent] = useState<string | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string>('');
 
@@ -82,6 +114,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [radioSubtitle, setRadioSubtitle] = useState('');
   const [radioPrimaryUrl, setRadioPrimaryUrl] = useState('');
   const [radioFallbackUrl, setRadioFallbackUrl] = useState('');
+
+  // Category manager filter
+  const [catManagerFilter, setCatManagerFilter] = useState('');
+
+  // Security & Backup state
+  const [pinInput, setPinInput] = useState('');
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [progressMsg, setProgressMsg] = useState<string>('');
@@ -96,10 +136,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     seriesCount: 0,
     historyCount: 0,
     favoritesCount: 0,
+    epgCount: 0,
   });
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
-  // Live countdown refresh every minute so remaining hours stay accurate
   const [, setTick] = useState(0);
   useEffect(() => {
     const t = window.setInterval(() => setTick((v) => v + 1), 60000);
@@ -126,6 +166,75 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setWorkerUrlInput(settings.cloudflareWorkerUrl);
   }, [settings.cloudflareWorkerUrl]);
 
+  const orderedCategories = useMemo(() => {
+    const prefs = settings.categoryPreferences || {};
+    const merged = new Set<string>([...allCategories, ...Object.keys(prefs)]);
+    const list = Array.from(merged).map((name, idx) => ({
+      name,
+      pref: prefs[name] ?? {
+        categoryName: name,
+        hidden: false,
+        locked: false,
+        order: idx,
+      },
+    }));
+    list.sort((a, b) => a.pref.order - b.pref.order || a.name.localeCompare(b.name, 'ar'));
+    return list;
+  }, [allCategories, settings.categoryPreferences]);
+
+  const visibleManagedCategories = useMemo(() => {
+    const q = catManagerFilter.trim().toLowerCase();
+    if (!q) return orderedCategories.slice(0, 50);
+    return orderedCategories.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 50);
+  }, [orderedCategories, catManagerFilter]);
+
+  const updateCategoryPref = async (
+    categoryName: string,
+    patch: Partial<CategoryPreference>
+  ) => {
+    const nextPrefs: Record<string, CategoryPreference> = {
+      ...(settings.categoryPreferences || {}),
+    };
+    orderedCategories.forEach((item, idx) => {
+      if (!nextPrefs[item.name]) {
+        nextPrefs[item.name] = {
+          categoryName: item.name,
+          hidden: false,
+          locked: false,
+          order: idx,
+        };
+      }
+    });
+    nextPrefs[categoryName] = {
+      ...nextPrefs[categoryName],
+      ...patch,
+      categoryName,
+    };
+    await onUpdateSettings({ ...settings, categoryPreferences: nextPrefs });
+  };
+
+  const moveCategoryOrder = async (categoryName: string, direction: -1 | 1) => {
+    const idx = orderedCategories.findIndex((c) => c.name === categoryName);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= orderedCategories.length) return;
+
+    const reordered = [...orderedCategories];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(targetIdx, 0, moved);
+
+    const nextPrefs: Record<string, CategoryPreference> = {
+      ...(settings.categoryPreferences || {}),
+    };
+    reordered.forEach((item, i) => {
+      nextPrefs[item.name] = {
+        ...item.pref,
+        categoryName: item.name,
+        order: i,
+      };
+    });
+    await onUpdateSettings({ ...settings, categoryPreferences: nextPrefs });
+  };
+
   const resetForm = () => {
     setEditingId(null);
     setProfileName('');
@@ -134,6 +243,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setPassword('');
     setM3uUrl('');
     setM3uExpiryInput('');
+    setEpgUrlInput('');
+    setCustomUserAgent('');
+    setCustomReferer('');
     setUploadedFileContent(null);
     setUploadedFileName('');
   };
@@ -146,6 +258,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setUsername(acc.username || '');
     setPassword(acc.password || '');
     setM3uUrl(acc.m3uUrl || '');
+    setEpgUrlInput(acc.epgUrl || '');
+    setCustomUserAgent(acc.customUserAgent || '');
+    setCustomReferer(acc.customReferer || '');
     setUploadedFileContent(null);
     setUploadedFileName('');
     if (acc.expDate && acc.expDate > 0) {
@@ -196,7 +311,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         host: hostUrl.trim(),
         username: username.trim(),
         password: password.trim(),
+        epgUrl: epgUrlInput.trim() || undefined,
+        customUserAgent: customUserAgent.trim() || undefined,
+        customReferer: customReferer.trim() || undefined,
         isActive,
+        enabledForMerge: existing?.enabledForMerge ?? true,
         createdAt: existing?.createdAt,
         expDate: existing?.expDate,
       };
@@ -214,7 +333,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         name,
         type: 'm3u',
         m3uUrl: m3uUrl.trim() || existing?.m3uUrl,
+        epgUrl: epgUrlInput.trim() || undefined,
+        customUserAgent: customUserAgent.trim() || undefined,
+        customReferer: customReferer.trim() || undefined,
         isActive,
+        enabledForMerge: existing?.enabledForMerge ?? true,
         createdAt: existing?.createdAt ?? Math.floor(Date.now() / 1000),
         expDate: optionalExp,
       };
@@ -269,6 +392,41 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     }
   };
 
+  const handleSyncAccountEpg = async (acc: AccountRecord) => {
+    setFeedback(null);
+    setSyncingId(acc.id);
+    setProgressMsg(`جاري جلب دليل البرامج (XMLTV) لحساب "${acc.name}"...`);
+    try {
+      const count = await syncAccountXmltvEpg(acc, settings);
+      await onRefreshData();
+      await loadStats();
+      setFeedback({
+        kind: 'ok',
+        text:
+          count > 0
+            ? `تمت مزامنة ${count.toLocaleString('en-US')} برنامج في دليل EPG بنجاح`
+            : 'لم يتم العثور على برامج في رابط XMLTV الخاص بهذا الحساب',
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر مزامنة دليل البرامج XMLTV',
+      });
+    } finally {
+      setSyncingId(null);
+      setProgressMsg('');
+    }
+  };
+
+  const handleToggleAccountMerge = async (acc: AccountRecord) => {
+    const nextAcc: AccountRecord = {
+      ...acc,
+      enabledForMerge: !(acc.enabledForMerge ?? true),
+    };
+    await iptvDb.saveAccount(nextAcc);
+    await onRefreshData();
+  };
+
   const handleDeleteAccount = async (acc: AccountRecord) => {
     await iptvDb.deleteAccount(acc.id);
     if (acc.isActive) {
@@ -319,6 +477,105 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     });
     resetRadioForm();
     setFeedback({ kind: 'ok', text: 'تم حفظ بيانات محطة الراديو بنجاح' });
+  };
+
+  const handleSetPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = pinInput.trim();
+    if (!/^\d{4,8}$/.test(trimmed)) {
+      setFeedback({ kind: 'err', text: 'يرجى إدخال رقم سري مكوّن من 4 إلى 8 أرقام فقط' });
+      return;
+    }
+    const { hash, salt } = await hashPinCode(trimmed);
+    await onUpdateSettings({
+      ...settings,
+      pinHash: hash,
+      pinSalt: salt,
+      lockSettingsWithPin: true,
+    });
+    setPinInput('');
+    setFeedback({ kind: 'ok', text: 'تم تفعيل وحفظ الرقم السري (SHA-256) بنجاح' });
+  };
+
+  const handleDisablePin = async () => {
+    await onUpdateSettings({
+      ...settings,
+      pinHash: undefined,
+      pinSalt: undefined,
+      lockSettingsWithPin: false,
+    });
+    setFeedback({ kind: 'ok', text: 'تم إلغاء قفل الرقم السري' });
+  };
+
+  const handleExportBackup = async () => {
+    setFeedback(null);
+    if (backupPassphrase.trim().length < 4) {
+      setFeedback({
+        kind: 'err',
+        text: 'أدخل كلمة مرور من 4 أحرف على الأقل لتشفير النسخة الاحتياطية',
+      });
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const payload = await iptvDb.exportBackupPayload();
+      const envelope = await encryptBackupPayload(payload, backupPassphrase.trim());
+      const blob = new Blob([JSON.stringify(envelope, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `novastream-backup-${new Date().toISOString().slice(0, 10)}.novabackup`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setFeedback({
+        kind: 'ok',
+        text: 'تم تصدير النسخة الاحتياطية المشفرة (AES-256-GCM) بنجاح',
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تصدير النسخة الاحتياطية',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (backupPassphrase.trim().length < 4) {
+      setFeedback({
+        kind: 'err',
+        text: 'يرجى كتابة كلمة مرور فك التشفير أولاً قبل اختيار ملف النسخة الاحتياطية',
+      });
+      return;
+    }
+
+    setBackupBusy(true);
+    try {
+      const raw = await file.text();
+      const payload = await decryptBackupEnvelope(raw, backupPassphrase.trim());
+      await iptvDb.restoreBackupPayload(payload);
+      await refreshRadioStations();
+      await onRefreshData();
+      await loadStats();
+      setFeedback({
+        kind: 'ok',
+        text: `تمت استعادة ${payload.accounts.length} حساب ومفضلات وإعدادات بنجاح. اضغط "مزامنة" لتحديث القنوات.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'فشل استعادة النسخة الاحتياطية',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
   };
 
   const handleClearMediaCache = async () => {
@@ -387,7 +644,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <span>الحسابات المسجلة وتواريخ الانتهاء</span>
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              أضف اشتراك Xtream Codes أو رابط/ملف M3U مع متابعة تاريخ التفعيل والانتهاء والمدة المتبقية
+              أضف اشتراكات Xtream Codes أو قوائم M3U مع دعم دمج السيرفرات ودليل XMLTV وترويسات الطلب المخصصة
             </p>
           </div>
 
@@ -435,7 +692,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <div>
                 <label className="block text-xs text-slate-300 mb-1.5">رابط الخادم (Host URL)</label>
                 <input
-                  type="url"
+                  type={settings.privacyHideCredentials ? 'password' : 'url'}
                   dir="ltr"
                   value={hostUrl}
                   onChange={(e) => setHostUrl(e.target.value)}
@@ -446,7 +703,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <div>
                 <label className="block text-xs text-slate-300 mb-1.5">اسم المستخدم</label>
                 <input
-                  type="text"
+                  type={settings.privacyHideCredentials ? 'password' : 'text'}
                   dir="ltr"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -471,7 +728,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <div className="sm:col-span-2">
                 <label className="block text-xs text-slate-300 mb-1.5">رابط قائمة M3U</label>
                 <input
-                  type="url"
+                  type={settings.privacyHideCredentials ? 'password' : 'url'}
                   dir="ltr"
                   value={m3uUrl}
                   onChange={(e) => setM3uUrl(e.target.value)}
@@ -507,6 +764,43 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
             </>
           )}
+
+          {/* Advanced optional fields: EPG URL, Custom User-Agent, Custom Referer */}
+          <div className="sm:col-span-2">
+            <label className="block text-xs text-slate-300 mb-1.5">
+              رابط دليل البرامج EPG XMLTV (اختياري)
+            </label>
+            <input
+              type="url"
+              dir="ltr"
+              value={epgUrlInput}
+              onChange={(e) => setEpgUrlInput(e.target.value)}
+              placeholder="http://provider.com/xmltv.php..."
+              className="w-full min-h-[44px] rounded-xl bg-slate-900/90 border border-slate-700/80 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1.5">User-Agent مخصص (اختياري)</label>
+            <input
+              type="text"
+              dir="ltr"
+              value={customUserAgent}
+              onChange={(e) => setCustomUserAgent(e.target.value)}
+              placeholder="VLC/3.0.18 LibVLC"
+              className="w-full min-h-[44px] rounded-xl bg-slate-900/90 border border-slate-700/80 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1.5">Referer مخصص (اختياري)</label>
+            <input
+              type="text"
+              dir="ltr"
+              value={customReferer}
+              onChange={(e) => setCustomReferer(e.target.value)}
+              placeholder="https://referer.example"
+              className="w-full min-h-[44px] rounded-xl bg-slate-900/90 border border-slate-700/80 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+            />
+          </div>
 
           <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center gap-2 pt-1">
             <button
@@ -551,6 +845,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   ? AlertTriangle
                   : CheckCircle2;
 
+              const rawAddress = acc.type === 'xtream' ? acc.host : acc.m3uUrl || 'ملف محلي M3U';
+              const shownAddress = settings.privacyHideCredentials
+                ? maskSecretString(rawAddress)
+                : rawAddress;
+
               return (
                 <div
                   key={acc.id}
@@ -576,7 +875,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         )}
                       </div>
                       <p className="text-[11px] text-slate-400 mt-0.5 truncate" dir="ltr">
-                        {acc.type === 'xtream' ? acc.host : acc.m3uUrl || 'ملف محلي M3U'}
+                        {shownAddress}
                       </p>
                     </div>
 
@@ -610,11 +909,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 flex-wrap">
                     <span className="font-mono-tabular">
                       قنوات: {acc.channelCount ?? 0} · أفلام: {acc.movieCount ?? 0} · مسلسلات:{' '}
                       {acc.seriesCount ?? 0}
                     </span>
+                    <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={acc.enabledForMerge ?? true}
+                        onChange={() => handleToggleAccountMerge(acc)}
+                        className="w-4 h-4 accent-sky-400 cursor-pointer"
+                      />
+                      <span>دمج بالقائمة الموحدة</span>
+                    </label>
                   </div>
 
                   {/* Account Actions */}
@@ -625,7 +933,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         onClick={() => onSwitchAccount(acc.id)}
                         className="min-h-[40px] px-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer"
                       >
-                        تفعيل الحساب
+                        تفعيل
                       </button>
                     )}
                     <button
@@ -639,6 +947,17 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       />
                       <span>مزامنة</span>
                     </button>
+                    {(acc.type === 'xtream' || acc.epgUrl) && (
+                      <button
+                        type="button"
+                        disabled={syncingId === acc.id}
+                        onClick={() => handleSyncAccountEpg(acc)}
+                        className="min-h-[40px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        <span>مزامنة EPG</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleEditAccount(acc)}
@@ -663,7 +982,381 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </div>
       </section>
 
-      {/* Section 2: Live Radio Stations Manager */}
+      {/* Section 2: Smart Playback Engine, Multi-Source & Auto-Cleanup */}
+      <section className="rounded-3xl glass-panel border border-slate-800/80 p-4 sm:p-6 space-y-5">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+            <Layers className="w-5 h-5 text-sky-400" />
+            <span>محرك البث الذكي، الدمج والتنظيف التلقائي</span>
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            التحكم في وضع التخزين المؤقت، التبديل التلقائي للسيرفرات الاحتياطية، دمج القوائم وتنقية الأسماء
+          </p>
+        </div>
+
+        {/* Dynamic Buffer Mode */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ ...settings, bufferMode: 'fast_zapping' })}
+            className={`p-4 rounded-2xl border text-right cursor-pointer transition-colors ${
+              settings.bufferMode === 'fast_zapping'
+                ? 'bg-sky-500/15 border-sky-400/50'
+                : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="font-bold text-sm text-white flex items-center gap-2">
+                <Zap className="w-4 h-4 text-sky-400" />
+                <span>وضع السرعة (Fast Zapping Mode)</span>
+              </span>
+              {settings.bufferMode === 'fast_zapping' && (
+                <CheckCircle2 className="w-4 h-4 text-sky-400" />
+              )}
+            </div>
+            <p className="text-xs text-slate-400">
+              تقليل الـ Buffer للحد الأدنى لفتح القنوات المباشرة في أجزاء من الثانية مع تقليل التأخير.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ ...settings, bufferMode: 'stability' })}
+            className={`p-4 rounded-2xl border text-right cursor-pointer transition-colors ${
+              settings.bufferMode === 'stability'
+                ? 'bg-emerald-500/15 border-emerald-400/50'
+                : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="font-bold text-sm text-white flex items-center gap-2">
+                <Shield className="w-4 h-4 text-emerald-400" />
+                <span>وضع الثبات (Stability Mode)</span>
+              </span>
+              {settings.bufferMode === 'stability' && (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              )}
+            </div>
+            <p className="text-xs text-slate-400">
+              مضاعفة حجم التخزين المؤقت (Buffer) لمنع التقطيع تماماً عند ضعف أو تذبذب الإنترنت.
+            </p>
+          </button>
+        </div>
+
+        {/* Toggle grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <label className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="text-sm font-semibold text-white">
+                التبديل التلقائي للسيرفر الاحتياطي (Auto-Failover)
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                البحث التلقائي عن جودة بديلة أو سيرفر آخر عند التوقف لأكثر من 3 ثوانٍ
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoFailover}
+              onChange={(e) =>
+                onUpdateSettings({ ...settings, autoFailover: e.target.checked })
+              }
+              className="w-5 h-5 accent-sky-400 shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <label className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="text-sm font-semibold text-white">
+                تنظيف أسماء القنوات تلقائياً (Auto-Cleanup)
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                حذف البادئات والرموز المزعجة مثل |AR| و VIP و ### لترتيب وعرض احترافي
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoCleanNames}
+              onChange={(e) =>
+                onUpdateSettings({ ...settings, autoCleanNames: e.target.checked })
+              }
+              className="w-5 h-5 accent-sky-400 shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <label className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="text-sm font-semibold text-white">
+                دمج جميع القوائم والحسابات (Multi-Playlist Merging)
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                عرض قنوات وأفلام جميع الاشتراكات المفعّلة في واجهة واحدة مع إمكانية التصفية
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.mergeAllAccounts}
+              onChange={async (e) => {
+                await onUpdateSettings({ ...settings, mergeAllAccounts: e.target.checked });
+                await onRefreshData();
+              }}
+              className="w-5 h-5 accent-sky-400 shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <label className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="text-sm font-semibold text-white">
+                تحديث صامت في الخلفية (Silent Background Sync)
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                تحديث القوائم القديمة بصمت في الخلفية بدون تجميد الواجهة عند التشغيل
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.silentBackgroundSync}
+              onChange={(e) =>
+                onUpdateSettings({ ...settings, silentBackgroundSync: e.target.checked })
+              }
+              className="w-5 h-5 accent-sky-400 shrink-0 cursor-pointer"
+            />
+          </label>
+        </div>
+      </section>
+
+      {/* Section 3: Category Manager */}
+      <section className="rounded-3xl glass-panel border border-slate-800/80 p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+              <FolderKanban className="w-5 h-5 text-indigo-400" />
+              <span>إدارة وتنظيم التصنيفات (Category Manager)</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              تحكم في إخفاء أو إظهار الأقسام، إعادة ترتيب أولويتها، أو قفلها برقم سري (PIN)
+            </p>
+          </div>
+
+          <input
+            type="search"
+            value={catManagerFilter}
+            onChange={(e) => setCatManagerFilter(e.target.value)}
+            placeholder="بحث في التصنيفات..."
+            className="sm:w-64 min-h-[42px] rounded-xl bg-slate-900/90 border border-slate-700/80 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+          />
+        </div>
+
+        {orderedCategories.length === 0 ? (
+          <div className="text-center py-6 text-xs text-slate-400 border border-dashed border-slate-800 rounded-2xl">
+            قم بمزامنة حساب أولاً ليتم عرض التصنيفات المتاحة هنا.
+          </div>
+        ) : (
+          <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1">
+            {visibleManagedCategories.map(({ name, pref }) => (
+              <div
+                key={name}
+                className="px-3 py-2 rounded-xl bg-slate-900/65 border border-slate-800 flex items-center justify-between gap-2"
+              >
+                <span
+                  className={`text-xs sm:text-sm font-medium truncate ${
+                    pref.hidden ? 'text-slate-500 line-through' : 'text-white'
+                  }`}
+                >
+                  {name}
+                </span>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => moveCategoryOrder(name, -1)}
+                    className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer"
+                    title="تحريك لأعلى"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => moveCategoryOrder(name, 1)}
+                    className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer"
+                    title="تحريك لأسفل"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateCategoryPref(name, { hidden: !pref.hidden })}
+                    className={`min-h-[36px] px-2.5 rounded-lg text-xs flex items-center gap-1 cursor-pointer ${
+                      pref.hidden
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    }`}
+                    title={pref.hidden ? 'إظهار التصنيف' : 'إخفاء التصنيف'}
+                  >
+                    {pref.hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    <span className="hidden sm:inline">{pref.hidden ? 'مخفي' : 'ظاهر'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!settings.pinHash) {
+                        setFeedback({
+                          kind: 'err',
+                          text: 'يرجى تعيين الرقم السري (PIN) من قسم الأمان أدناه قبل قفل التصنيفات',
+                        });
+                        return;
+                      }
+                      updateCategoryPref(name, { locked: !pref.locked });
+                    }}
+                    className={`min-h-[36px] px-2.5 rounded-lg text-xs flex items-center gap-1 cursor-pointer ${
+                      pref.locked
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    }`}
+                    title={pref.locked ? 'إلغاء القفل' : 'قفل بالرقم السري'}
+                  >
+                    {pref.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                    <span className="hidden sm:inline">{pref.locked ? 'مقفل' : 'مفتوح'}</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Section 4: Pro Security, Privacy Masking & Encrypted Backup */}
+      <section className="rounded-3xl glass-panel border border-slate-800/80 p-4 sm:p-6 space-y-5">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-amber-400" />
+            <span>الأمان المتقدم، الخصوصية والنسخ الاحتياطي المشفر</span>
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            حماية الإعدادات والأقسام برقم سري مشفر، إخفاء بيانات السيرفرات، وتصدير/استعادة نسخة احتياطية مشفرة بتقنية AES-256-GCM
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* PIN Lock & Privacy */}
+          <div className="rounded-2xl bg-slate-900/60 border border-slate-800 p-4 space-y-4">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <div className="text-sm font-semibold text-white">
+                  وضع الخصوصية (Privacy Masking)
+                </div>
+                <div className="text-xs text-slate-400">
+                  إخفاء روابط الخوادم وكلمات المرور وقوائم M3U في الواجهة
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.privacyHideCredentials}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    ...settings,
+                    privacyHideCredentials: e.target.checked,
+                  })
+                }
+                className="w-5 h-5 accent-amber-400 shrink-0 cursor-pointer"
+              />
+            </label>
+
+            <div className="pt-3 border-t border-slate-800 space-y-3">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Lock className="w-4 h-4 text-sky-400" />
+                <span>قفل الرقابة الأبوية والإعدادات (PIN Lock)</span>
+              </div>
+
+              {settings.pinHash ? (
+                <div className="space-y-3">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+                    <span>طلب الرقم السري عند فتح صفحة الإعدادات</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.lockSettingsWithPin}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          ...settings,
+                          lockSettingsWithPin: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-sky-400 cursor-pointer"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleDisablePin}
+                    className="min-h-[40px] px-4 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-xs font-semibold cursor-pointer"
+                  >
+                    إلغاء وتصفير الرقم السري
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleSetPin} className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    dir="ltr"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="أدخل 4 أرقام (مثال: 1234)"
+                    className="flex-1 min-h-[44px] rounded-xl bg-slate-950/80 border border-slate-700 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer shrink-0"
+                  >
+                    تفعيل القفل
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+
+          {/* AES-256 Encrypted Backup & Restore */}
+          <div className="rounded-2xl bg-slate-900/60 border border-slate-800 p-4 space-y-3">
+            <div className="text-sm font-semibold text-white">
+              نسخ احتياطي واستعادة مشفرة (AES-256-GCM)
+            </div>
+            <p className="text-xs text-slate-400">
+              يصدر ملفاً مشفراً يحتوي على الحسابات والمفضلة ومحطات الراديو وإعدادات التصنيفات لنقلها بأمان إلى أي جهاز آخر.
+            </p>
+            <input
+              type="password"
+              value={backupPassphrase}
+              onChange={(e) => setBackupPassphrase(e.target.value)}
+              placeholder="كلمة مرور التشفير / فك التشفير..."
+              className="w-full min-h-[44px] rounded-xl bg-slate-950/80 border border-slate-700 px-3 text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={handleExportBackup}
+                className="min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>تصدير نسخة مشفرة</span>
+              </button>
+
+              <label className="min-h-[44px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer">
+                <Upload className="w-4 h-4 text-sky-400" />
+                <span>استعادة من ملف (.novabackup)</span>
+                <input
+                  type="file"
+                  accept=".novabackup,.json"
+                  onChange={handleRestoreBackup}
+                  disabled={backupBusy}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 5: Live Radio Stations Manager */}
       <section
         ref={radioSectionRef}
         id="radio-manager"
@@ -788,11 +1481,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
                 <div className="text-[11px] text-slate-400 space-y-1 bg-slate-950/60 rounded-xl p-2.5 border border-slate-800/80" dir="ltr">
                   <div className="truncate">
-                    <span className="text-sky-400">Primary:</span> {station.primaryUrl}
+                    <span className="text-sky-400">Primary:</span>{' '}
+                    {settings.privacyHideCredentials
+                      ? maskSecretString(station.primaryUrl)
+                      : station.primaryUrl}
                   </div>
                   <div className="truncate">
                     <span className="text-emerald-400">Fallback:</span>{' '}
-                    {station.fallbackUrl || '—'}
+                    {station.fallbackUrl
+                      ? settings.privacyHideCredentials
+                        ? maskSecretString(station.fallbackUrl)
+                        : station.fallbackUrl
+                      : '—'}
                   </div>
                 </div>
 
@@ -822,7 +1522,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </div>
       </section>
 
-      {/* Section 3: Cache & Storage Manager */}
+      {/* Section 6: Cache & Storage Manager */}
       <section className="rounded-3xl glass-panel border border-slate-800/80 p-4 sm:p-6 space-y-4">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
@@ -830,11 +1530,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <span>إدارة الكاش والتخزين المحلي (IndexedDB)</span>
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            تُخزن القوائم محلياً على جهازك لسرعة تصفح فائقة وبدون استهلاك باندويث الخادم
+            تُخزن القوائم ودليل البرامج محلياً على جهازك لسرعة تصفح فائقة وبدون استهلاك باندويث الخادم
           </p>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
           <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
             <span className="text-[11px] text-slate-400 block">المساحة المستخدمة</span>
             <span className="font-mono-tabular text-lg font-bold text-sky-300">
@@ -842,24 +1542,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </div>
           <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
-            <span className="text-[11px] text-slate-400 block">القنوات المخزنة</span>
+            <span className="text-[11px] text-slate-400 block">القنوات</span>
             <span className="font-mono-tabular text-lg font-bold text-white">
               {stats.liveCount.toLocaleString('en-US')}
             </span>
           </div>
           <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
-            <span className="text-[11px] text-slate-400 block">الأفلام المخزنة</span>
+            <span className="text-[11px] text-slate-400 block">الأفلام</span>
             <span className="font-mono-tabular text-lg font-bold text-white">
               {stats.movieCount.toLocaleString('en-US')}
             </span>
           </div>
           <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
-            <span className="text-[11px] text-slate-400 block">المسلسلات المخزنة</span>
+            <span className="text-[11px] text-slate-400 block">المسلسلات</span>
             <span className="font-mono-tabular text-lg font-bold text-white">
               {stats.seriesCount.toLocaleString('en-US')}
             </span>
           </div>
-          <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3 col-span-2 sm:col-span-1">
+          <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
+            <span className="text-[11px] text-slate-400 block">برامج EPG</span>
+            <span className="font-mono-tabular text-lg font-bold text-emerald-300">
+              {stats.epgCount.toLocaleString('en-US')}
+            </span>
+          </div>
+          <div className="rounded-2xl bg-slate-900/70 border border-slate-800 p-3">
             <span className="text-[11px] text-slate-400 block">سجل المشاهدة</span>
             <span className="font-mono-tabular text-lg font-bold text-white">
               {stats.historyCount.toLocaleString('en-US')}
@@ -921,7 +1627,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         )}
       </section>
 
-      {/* Section 3: Connection & Proxy Settings */}
+      {/* Section 7: Connection & Proxy Settings */}
       <section className="rounded-3xl glass-panel border border-slate-800/80 p-4 sm:p-6 space-y-4">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
@@ -957,7 +1663,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-400">
-              يحاول الاتصال المباشر أولاً ثم يستخدم /api/proxy لجلب نصوص M3U و JSON فقط لتخطي CORS.
+              يحاول الاتصال المباشر أولاً ثم يستخدم /api/proxy لجلب نصوص M3U و JSON و XMLTV فقط لتخطي CORS.
             </p>
           </button>
 

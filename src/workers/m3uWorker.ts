@@ -108,6 +108,7 @@ self.onmessage = (event: MessageEvent<M3uWorkerRequest>) => {
       logo: string;
       group: string;
       tvgId: string;
+      catchupDays: number;
     } | null = null;
     let currentExtGrp = '';
     let processed = 0;
@@ -125,12 +126,15 @@ self.onmessage = (event: MessageEvent<M3uWorkerRequest>) => {
         const logo = extractAttr(attrPart, 'tvg-logo');
         const group = extractAttr(attrPart, 'group-title') || currentExtGrp || 'عام';
         const tvgId = extractAttr(attrPart, 'tvg-id');
+        const catchupDaysRaw = extractAttr(attrPart, 'catchup-days') || extractAttr(attrPart, 'tvg-rec');
+        const catchupDays = Number(catchupDaysRaw) || 0;
 
         currentMeta = {
           name: rawTitle || tvgName || 'قناة بدون اسم',
           logo,
           group,
           tvgId,
+          catchupDays,
         };
         continue;
       }
@@ -152,6 +156,7 @@ self.onmessage = (event: MessageEvent<M3uWorkerRequest>) => {
           logo: '',
           group: currentExtGrp || 'عام',
           tvgId: '',
+          catchupDays: 0,
         };
 
         const streamHash = hashString(`${line}:${meta.name}:${processed}`);
@@ -168,6 +173,8 @@ self.onmessage = (event: MessageEvent<M3uWorkerRequest>) => {
             logo: meta.logo,
             streamUrl: line,
             tvgId: meta.tvgId,
+            hasCatchup: meta.catchupDays > 0,
+            catchupDays: meta.catchupDays,
           });
         } else if (classified.kind === 'movie') {
           const yearMatch = meta.name.match(/\b(19\d{2}|20\d{2})\b/);

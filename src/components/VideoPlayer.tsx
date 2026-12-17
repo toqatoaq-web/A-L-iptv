@@ -21,18 +21,25 @@ import {
   SkipForward,
   X,
   Sliders,
+  Zap,
+  Shield,
+  PanelBottomOpen,
 } from 'lucide-react';
-import type { AppSettings, PlayerSession } from '../types/iptv';
+import type { AppSettings, LiveChannel, PlayerSession } from '../types/iptv';
 import { formatDurationSeconds } from '../utils/dateUtils';
 import { buildCloudflareWorkerUrl } from '../services/iptvService';
+import { findFailoverCandidates } from '../services/playbackFailover';
 import { useRadioPlayer } from '../context/RadioPlayerContext';
 
 interface VideoPlayerProps {
   session: PlayerSession;
   settings: AppSettings;
   embedded?: boolean;
+  allLiveChannels?: LiveChannel[];
   onClose?: () => void;
   onOpenSettings?: () => void;
+  onUpdateSettings?: (next: AppSettings) => void;
+  onMinimizeToPip?: (session: PlayerSession) => void;
   onSaveProgress?: (positionSeconds: number, durationSeconds: number) => void;
 }
 
@@ -47,8 +54,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   session,
   settings,
   embedded = false,
+  allLiveChannels,
   onClose,
   onOpenSettings,
+  onUpdateSettings,
+  onMinimizeToPip,
   onSaveProgress,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -56,8 +66,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
   const controlsTimerRef = useRef<number | null>(null);
+  const failoverNoticeTimerRef = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const usedFallbackTsRef = useRef(false);
+  const triedUrlsRef = useRef<Set<string>>(new Set());
+  const activeFallbackTsRef = useRef<string | undefined>(session.fallbackTsUrl);
   const { pauseForVideoFocus } = useRadioPlayer();
 
   const [activeUrl, setActiveUrl] = useState(session.streamUrl);
@@ -81,6 +94,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [showExternalMenu, setShowExternalMenu] = useState(false);
 
   const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [failoverNotice, setFailoverNotice] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [reconnectCount, setReconnectCount] = useState(0);
 
@@ -94,8 +108,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     pauseForVideoFocus();
     setActiveUrl(session.streamUrl);
+    activeFallbackTsRef.current = session.fallbackTsUrl;
+    triedUrlsRef.current = new Set([session.streamUrl]);
     setUsingWorkerProxy(false);
     setPlaybackError(null);
+    setFailoverNotice(null);
     reconnectAttemptsRef.current = 0;
     usedFallbackTsRef.current = false;
     setReconnectCount(0);
@@ -103,7 +120,61 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setSubtitleTracks([]);
     setSelectedAudioTrack(-1);
     setSelectedSubtitleTrack(-1);
-  }, [session.streamUrl, session.itemId, session.episodeId, pauseForVideoFocus]);
+  }, [session.streamUrl, session.fallbackTsUrl, session.itemId, session.episodeId, pauseForVideoFocus]);
+
+  const showFailoverToast = useCallback((message: string) => {
+    if (failoverNoticeTimerRef.current) {
+      window.clearTimeout(failoverNoticeTimerRef.current);
+    }
+    setFailoverNotice(message);
+    failoverNoticeTimerRef.current = window.setTimeout(() => {
+      setFailoverNotice(null);
+    }, 5000);
+  }, []);
+
+  const attemptAutoFailover = useCallback((): boolean => {
+    if (
+      !settings.autoFailover ||
+      session.mediaType !== 'live' ||
+      !allLiveChannels ||
+      allLiveChannels.length === 0
+    ) {
+      return false;
+    }
+
+    const candidates = findFailoverCandidates(
+      session.itemId,
+      session.title,
+      activeUrl,
+      allLiveChannels,
+      triedUrlsRef.current
+    );
+
+    if (candidates.length === 0) return false;
+    const backup = candidates[0];
+    triedUrlsRef.current.add(backup.streamUrl);
+    usedFallbackTsRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    activeFallbackTsRef.current = backup.fallbackTsUrl;
+    setPlaybackError(null);
+    setReconnectCount(0);
+    const displayName = settings.autoCleanNames
+      ? backup.cleanName || backup.name
+      : backup.name;
+    const sourceTag = backup.accountName ? ` (${backup.accountName})` : '';
+    showFailoverToast(`تم التحويل تلقائياً للسيرفر البديل: ${displayName}${sourceTag}`);
+    setActiveUrl(backup.streamUrl);
+    return true;
+  }, [
+    settings.autoFailover,
+    settings.autoCleanNames,
+    session.mediaType,
+    session.itemId,
+    session.title,
+    allLiveChannels,
+    activeUrl,
+    showFailoverToast,
+  ]);
 
   const scheduleHideControls = useCallback(() => {
     if (controlsTimerRef.current) {
@@ -154,6 +225,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const looksLikeTs =
         lower.endsWith('.ts') || lower.includes('.ts?') || lower.includes('output=mpegts');
 
+      const isStabilityMode = settings.bufferMode === 'stability';
+
       // Engine 1: MPEG-TS via mpegts.js
       if (looksLikeTs && mpegts.isSupported()) {
         setEngineLabel('MPEG-TS');
@@ -165,7 +238,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           },
           {
             enableWorker: true,
-            liveBufferLatencyChasing: session.mediaType === 'live',
+            liveBufferLatencyChasing: session.mediaType === 'live' && !isStabilityMode,
+            liveBufferLatencyMaxLatency: isStabilityMode ? 8.0 : 1.5,
+            liveBufferLatencyMinRemain: isStabilityMode ? 2.0 : 0.3,
           }
         );
         mpegtsRef.current = player;
@@ -173,6 +248,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         player.load();
 
         player.on(mpegts.Events.ERROR, (_type, detail) => {
+          if (attemptAutoFailover()) return;
           setIsBuffering(false);
           const msg = isMixedContent
             ? 'تعذر البث المباشر بسبب سياسة المحتوى المختلط (HTTP داخل HTTPS) أو حظر CORS من الخادم.'
@@ -199,8 +275,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setEngineLabel('HLS');
           const hls = new Hls({
             enableWorker: true,
-            lowLatencyMode: session.mediaType === 'live',
-            backBufferLength: 60,
+            lowLatencyMode: session.mediaType === 'live' && !isStabilityMode,
+            maxBufferLength: isStabilityMode ? 45 : 6,
+            maxMaxBufferLength: isStabilityMode ? 90 : 12,
+            liveSyncDurationCount: isStabilityMode ? 4 : 1,
+            backBufferLength: isStabilityMode ? 60 : 25,
           });
           hlsRef.current = hls;
           hls.loadSource(targetUrl);
@@ -237,11 +316,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             // Automatic fallback from .m3u8 -> .ts for Xtream live servers that only serve .ts
             if (
               !usedFallbackTsRef.current &&
-              session.fallbackTsUrl &&
+              activeFallbackTsRef.current &&
               data.type === Hls.ErrorTypes.NETWORK_ERROR
             ) {
               usedFallbackTsRef.current = true;
-              setActiveUrl(session.fallbackTsUrl);
+              setActiveUrl(activeFallbackTsRef.current);
+              return;
+            }
+
+            if (attemptAutoFailover()) {
               return;
             }
 
@@ -316,7 +399,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         { once: true }
       );
     },
-    [destroyEngines, isMixedContent, isVod, session.fallbackTsUrl, session.mediaType, session.resumeSeconds]
+    [
+      destroyEngines,
+      isMixedContent,
+      isVod,
+      session.mediaType,
+      session.resumeSeconds,
+      settings.bufferMode,
+      attemptAutoFailover,
+    ]
   );
 
   useEffect(() => {
@@ -352,18 +443,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
-  // Auto-reconnect on prolonged stall
+  // Auto-Failover after >3s stall on Live TV, or fallback auto-reconnect
   useEffect(() => {
     if (!isBuffering || playbackError) return;
-    const timer = window.setTimeout(() => {
+
+    const stallTimer = window.setTimeout(() => {
+      if (attemptAutoFailover()) return;
       if (reconnectAttemptsRef.current < 2 && !isMixedContent) {
         reconnectAttemptsRef.current += 1;
         setReconnectCount(reconnectAttemptsRef.current);
         loadStream(activeUrl);
       }
-    }, 10000);
-    return () => window.clearTimeout(timer);
-  }, [isBuffering, playbackError, activeUrl, isMixedContent, loadStream]);
+    }, settings.autoFailover && session.mediaType === 'live' ? 3200 : 9000);
+
+    return () => window.clearTimeout(stallTimer);
+  }, [
+    isBuffering,
+    playbackError,
+    activeUrl,
+    isMixedContent,
+    loadStream,
+    attemptAutoFailover,
+    settings.autoFailover,
+    session.mediaType,
+  ]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -547,6 +650,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }}
         onError={() => {
+          if (attemptAutoFailover()) return;
           setIsBuffering(false);
           if (!playbackError) {
             setPlaybackError(
@@ -558,6 +662,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
         className={`w-full h-full ${aspectClass} bg-black`}
       />
+
+      {/* Auto-Failover Subtle Visual Notice */}
+      {failoverNotice && (
+        <div className="absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-30 max-w-md px-3.5 py-2 rounded-xl bg-emerald-950/90 border border-emerald-400/50 text-emerald-200 text-xs font-semibold shadow-xl flex items-center gap-2 pointer-events-none">
+          <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span className="truncate">{failoverNotice}</span>
+        </div>
+      )}
 
       {/* Buffering Spinner */}
       {isBuffering && !playbackError && (
@@ -902,6 +1014,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             )}
 
+            {onUpdateSettings && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({
+                    ...settings,
+                    bufferMode:
+                      settings.bufferMode === 'fast_zapping' ? 'stability' : 'fast_zapping',
+                  })
+                }
+                className={`min-h-[44px] px-2.5 rounded-xl border flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                  settings.bufferMode === 'fast_zapping'
+                    ? 'bg-sky-500/20 border-sky-400/40 text-sky-300'
+                    : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                }`}
+                title="التبديل بين وضع السرعة ووضع الثبات"
+              >
+                {settings.bufferMode === 'fast_zapping' ? (
+                  <>
+                    <Zap className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">سرعة</span>
+                  </>
+                ) : (
+                  <>
+                    <Shield className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">ثبات</span>
+                  </>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={cycleAspect}
@@ -921,6 +1064,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             >
               <RefreshCw className="w-4 h-4" />
             </button>
+
+            {onMinimizeToPip && (
+              <button
+                type="button"
+                onClick={() =>
+                  onMinimizeToPip({
+                    ...session,
+                    streamUrl: activeUrl,
+                    resumeSeconds: currentTime,
+                  })
+                }
+                className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-700/70 text-sky-300 flex items-center justify-center cursor-pointer"
+                aria-label="تصغير إلى نافذة عائمة"
+                title="نافذة عائمة داخل التطبيق"
+              >
+                <PanelBottomOpen className="w-4 h-4" />
+              </button>
+            )}
 
             <button
               type="button"

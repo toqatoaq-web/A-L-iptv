@@ -8,6 +8,7 @@ import {
   X,
   CheckCircle2,
   Settings,
+  Lock,
 } from 'lucide-react';
 import type {
   AccountRecord,
@@ -22,6 +23,7 @@ import { fetchXtreamSeriesDetails } from '../services/iptvService';
 
 interface SeriesScreenProps {
   seriesList: SeriesItem[];
+  accounts?: AccountRecord[];
   favoriteIds: Set<string>;
   watchHistory: WatchHistoryItem[];
   activeAccount: AccountRecord | null;
@@ -30,12 +32,16 @@ interface SeriesScreenProps {
   onToggleFavorite: (itemId: string) => void;
   onPlaySession: (session: PlayerSession) => void;
   onGoToSettings: () => void;
+  onRequestUnlock?: (onSuccess: () => void) => void;
+  unlockedCategories?: Set<string>;
+  onMarkCategoryUnlocked?: (catName: string) => void;
   initialSeries?: SeriesItem | null;
   onClearInitialSeries?: () => void;
 }
 
 export const SeriesScreen: React.FC<SeriesScreenProps> = ({
   seriesList,
+  accounts,
   favoriteIds,
   watchHistory,
   activeAccount,
@@ -44,6 +50,9 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
   onToggleFavorite,
   onPlaySession,
   onGoToSettings,
+  onRequestUnlock,
+  unlockedCategories,
+  onMarkCategoryUnlocked,
   initialSeries,
   onClearInitialSeries,
 }) => {
@@ -98,20 +107,47 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
     return set;
   }, [watchHistory]);
 
+  const catPrefs = settings.categoryPreferences || {};
+
   const categories = useMemo(() => {
     const set = new Set<string>();
-    for (const s of seriesList) set.add(s.categoryName);
-    return Array.from(set);
-  }, [seriesList]);
+    for (const s of seriesList) {
+      if (catPrefs[s.categoryName]?.hidden) continue;
+      set.add(s.categoryName);
+    }
+    return Array.from(set).sort(
+      (a, b) => (catPrefs[a]?.order ?? Number.MAX_SAFE_INTEGER) - (catPrefs[b]?.order ?? Number.MAX_SAFE_INTEGER)
+    );
+  }, [seriesList, catPrefs]);
 
   const filteredSeries = useMemo(() => {
     return seriesList.filter((s) => {
+      const pref = catPrefs[s.categoryName];
+      if (pref?.hidden) return false;
+      if (pref?.locked && settings.pinHash && !unlockedCategories?.has(s.categoryName)) {
+        return false;
+      }
       if (onlyFavorites && !favoriteIds.has(s.id)) return false;
       if (selectedCategory !== 'ALL' && s.categoryName !== selectedCategory) return false;
-      if (debouncedSearch && !s.name.toLowerCase().includes(debouncedSearch)) return false;
+      if (debouncedSearch) {
+        const clean = (settings.autoCleanNames ? s.cleanName || s.name : s.name).toLowerCase();
+        if (!clean.includes(debouncedSearch) && !s.name.toLowerCase().includes(debouncedSearch)) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [seriesList, onlyFavorites, favoriteIds, selectedCategory, debouncedSearch]);
+  }, [
+    seriesList,
+    catPrefs,
+    settings.pinHash,
+    settings.autoCleanNames,
+    unlockedCategories,
+    onlyFavorites,
+    favoriteIds,
+    selectedCategory,
+    debouncedSearch,
+  ]);
 
   const rowCount = Math.ceil(filteredSeries.length / cols);
 
@@ -129,10 +165,11 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
       setSelectedSeason(existingSeasons[0]);
       return;
     }
-    if (activeAccount?.type === 'xtream') {
+    const ownerAccount = accounts?.find((a) => a.id === item.accountId) ?? activeAccount;
+    if (ownerAccount?.type === 'xtream') {
       setLoadingEpisodes(true);
       try {
-        const enriched = await fetchXtreamSeriesDetails(activeAccount, item, settings);
+        const enriched = await fetchXtreamSeriesDetails(ownerAccount, item, settings);
         setSelectedSeries(enriched);
         const keys = enriched.seasons ? Object.keys(enriched.seasons) : [];
         if (keys.length > 0) setSelectedSeason(keys[0]);
@@ -165,12 +202,17 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
       }
     }
 
+    const displayName = settings.autoCleanNames
+      ? seriesItem.cleanName || seriesItem.name
+      : seriesItem.name;
+
     onPlaySession({
-      title: `${seriesItem.name} — ح${episode.episodeNum}`,
+      title: `${displayName} — ح${episode.episodeNum}`,
       subtitle: `الموسم ${episode.seasonNum} · ${episode.title}`,
       streamUrl: episode.streamUrl,
       mediaType: 'series',
       itemId: seriesItem.id,
+      accountId: seriesItem.accountId,
       poster: episode.poster || seriesItem.poster,
       seasonNum: episode.seasonNum,
       episodeNum: episode.episodeNum,
@@ -255,20 +297,33 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
         >
           جميع التصنيفات
         </button>
-        {categories.map((cat) => (
-          <button
-            key={cat}
-            type="button"
-            onClick={() => setSelectedCategory(cat)}
-            className={`min-h-[40px] px-3.5 rounded-xl text-xs whitespace-nowrap cursor-pointer ${
-              selectedCategory === cat
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 font-semibold'
-                : 'bg-slate-900/70 text-slate-300 border border-slate-800 hover:border-slate-700'
-            }`}
-          >
-            {cat}
-          </button>
-        ))}
+        {categories.map((cat) => {
+          const isLocked = Boolean(catPrefs[cat]?.locked && settings.pinHash && !unlockedCategories?.has(cat));
+          return (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => {
+                if (isLocked && onRequestUnlock) {
+                  onRequestUnlock(() => {
+                    onMarkCategoryUnlocked?.(cat);
+                    setSelectedCategory(cat);
+                  });
+                  return;
+                }
+                setSelectedCategory(cat);
+              }}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                selectedCategory === cat
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 font-semibold'
+                  : 'bg-slate-900/70 text-slate-300 border border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              {isLocked && <Lock className="w-3 h-3 text-amber-400" />}
+              <span>{cat}</span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Virtualized Series Grid */}
@@ -326,7 +381,7 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
                           </div>
                           <div className="p-2.5 shrink-0">
                             <h3 className="text-xs sm:text-sm font-semibold text-white truncate">
-                              {series.name}
+                              {settings.autoCleanNames ? series.cleanName || series.name : series.name}
                             </h3>
                             <p className="text-[11px] text-slate-400 truncate mt-0.5">
                               {series.categoryName}
@@ -375,7 +430,9 @@ export const SeriesScreen: React.FC<SeriesScreenProps> = ({
               <div className="flex-1 min-w-0">
                 <div className="flex items-start justify-between gap-2">
                   <h2 className="font-display text-lg sm:text-xl font-bold text-white truncate">
-                    {selectedSeries.name}
+                    {settings.autoCleanNames
+                      ? selectedSeries.cleanName || selectedSeries.name
+                      : selectedSeries.name}
                   </h2>
                   <button
                     type="button"

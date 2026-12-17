@@ -1,6 +1,8 @@
 import type {
   AccountRecord,
   AppSettings,
+  EpgProgram,
+  EpgReminder,
   FavoriteItem,
   LiveChannel,
   MediaType,
@@ -9,9 +11,10 @@ import type {
   VodMovie,
   WatchHistoryItem,
 } from '../types/iptv';
+import type { BackupPayload } from '../utils/cryptoBackup';
 
 const DB_NAME = 'iptv_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORES = {
   ACCOUNTS: 'accounts',
@@ -22,6 +25,8 @@ const STORES = {
   HISTORY: 'watch_history',
   SETTINGS: 'settings',
   RADIO: 'radio_stations',
+  EPG: 'epg_programs',
+  REMINDERS: 'epg_reminders',
 } as const;
 
 export const DEFAULT_RADIO_STATIONS: RadioStation[] = [
@@ -51,6 +56,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cloudflareWorkerUrl: '',
   autoPlayNextEpisode: true,
   preferredAspectRatio: 'contain',
+  bufferMode: 'fast_zapping',
+  autoFailover: true,
+  autoCleanNames: true,
+  mergeAllAccounts: true,
+  silentBackgroundSync: true,
+  privacyHideCredentials: false,
+  lockSettingsWithPin: false,
+  categoryPreferences: {},
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -92,6 +105,13 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORES.RADIO)) {
         db.createObjectStore(STORES.RADIO, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORES.EPG)) {
+        const epgStore = db.createObjectStore(STORES.EPG, { keyPath: 'id' });
+        epgStore.createIndex('channelKey', 'channelKey', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORES.REMINDERS)) {
+        db.createObjectStore(STORES.REMINDERS, { keyPath: 'id' });
       }
     };
 
@@ -170,7 +190,7 @@ export const iptvDb = {
       }
     }
 
-    store.put(account);
+    store.put({ ...account, enabledForMerge: account.enabledForMerge ?? true });
     await txDone(tx);
   },
 
@@ -218,18 +238,24 @@ export const iptvDb = {
     await batchPut(STORES.SERIES, series);
   },
 
-  async getLiveChannels(accountId: string): Promise<LiveChannel[]> {
+  async getLiveChannels(accountId?: string): Promise<LiveChannel[]> {
     const db = await openDatabase();
     const tx = db.transaction(STORES.LIVE, 'readonly');
-    const index = tx.objectStore(STORES.LIVE).index('accountId');
-    return reqToPromise<LiveChannel[]>(index.getAll(IDBKeyRange.only(accountId)));
+    const store = tx.objectStore(STORES.LIVE);
+    if (!accountId) {
+      return reqToPromise<LiveChannel[]>(store.getAll());
+    }
+    return reqToPromise<LiveChannel[]>(store.index('accountId').getAll(IDBKeyRange.only(accountId)));
   },
 
-  async getMovies(accountId: string): Promise<VodMovie[]> {
+  async getMovies(accountId?: string): Promise<VodMovie[]> {
     const db = await openDatabase();
     const tx = db.transaction(STORES.MOVIES, 'readonly');
-    const index = tx.objectStore(STORES.MOVIES).index('accountId');
-    return reqToPromise<VodMovie[]>(index.getAll(IDBKeyRange.only(accountId)));
+    const store = tx.objectStore(STORES.MOVIES);
+    if (!accountId) {
+      return reqToPromise<VodMovie[]>(store.getAll());
+    }
+    return reqToPromise<VodMovie[]>(store.index('accountId').getAll(IDBKeyRange.only(accountId)));
   },
 
   async updateMovieDetails(movie: VodMovie): Promise<void> {
@@ -239,11 +265,14 @@ export const iptvDb = {
     await txDone(tx);
   },
 
-  async getSeries(accountId: string): Promise<SeriesItem[]> {
+  async getSeries(accountId?: string): Promise<SeriesItem[]> {
     const db = await openDatabase();
     const tx = db.transaction(STORES.SERIES, 'readonly');
-    const index = tx.objectStore(STORES.SERIES).index('accountId');
-    return reqToPromise<SeriesItem[]>(index.getAll(IDBKeyRange.only(accountId)));
+    const store = tx.objectStore(STORES.SERIES);
+    if (!accountId) {
+      return reqToPromise<SeriesItem[]>(store.getAll());
+    }
+    return reqToPromise<SeriesItem[]>(store.index('accountId').getAll(IDBKeyRange.only(accountId)));
   },
 
   async updateSeriesDetails(seriesItem: SeriesItem): Promise<void> {
@@ -254,11 +283,14 @@ export const iptvDb = {
   },
 
   // Favorites
-  async getFavorites(accountId: string): Promise<FavoriteItem[]> {
+  async getFavorites(accountId?: string): Promise<FavoriteItem[]> {
     const db = await openDatabase();
     const tx = db.transaction(STORES.FAVORITES, 'readonly');
-    const index = tx.objectStore(STORES.FAVORITES).index('accountId');
-    return reqToPromise<FavoriteItem[]>(index.getAll(IDBKeyRange.only(accountId)));
+    const store = tx.objectStore(STORES.FAVORITES);
+    if (!accountId) {
+      return reqToPromise<FavoriteItem[]>(store.getAll());
+    }
+    return reqToPromise<FavoriteItem[]>(store.index('accountId').getAll(IDBKeyRange.only(accountId)));
   },
 
   async toggleFavorite(accountId: string, mediaType: MediaType, itemId: string): Promise<boolean> {
@@ -285,11 +317,13 @@ export const iptvDb = {
   },
 
   // Watch History
-  async getWatchHistory(accountId: string): Promise<WatchHistoryItem[]> {
+  async getWatchHistory(accountId?: string): Promise<WatchHistoryItem[]> {
     const db = await openDatabase();
     const tx = db.transaction(STORES.HISTORY, 'readonly');
-    const index = tx.objectStore(STORES.HISTORY).index('accountId');
-    const list = await reqToPromise<WatchHistoryItem[]>(index.getAll(IDBKeyRange.only(accountId)));
+    const store = tx.objectStore(STORES.HISTORY);
+    const list = accountId
+      ? await reqToPromise<WatchHistoryItem[]>(store.index('accountId').getAll(IDBKeyRange.only(accountId)))
+      : await reqToPromise<WatchHistoryItem[]>(store.getAll());
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   },
 
@@ -355,15 +389,124 @@ export const iptvDb = {
     await txDone(tx);
   },
 
+  // EPG Programs & Reminders
+  async saveEpgPrograms(programs: EpgProgram[]): Promise<void> {
+    const now = Date.now();
+    // Retain up to 7 days past for Catch-Up and future programs
+    const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+    const valid = programs.filter((p) => p.endMs >= cutoff);
+    await batchPut(STORES.EPG, valid);
+  },
+
+  async getAllEpgPrograms(): Promise<EpgProgram[]> {
+    const db = await openDatabase();
+    const tx = db.transaction(STORES.EPG, 'readonly');
+    return reqToPromise<EpgProgram[]>(tx.objectStore(STORES.EPG).getAll());
+  },
+
+  async getEpgForChannel(channelKey: string): Promise<EpgProgram[]> {
+    if (!channelKey) return [];
+    const db = await openDatabase();
+    const tx = db.transaction(STORES.EPG, 'readonly');
+    const list = await reqToPromise<EpgProgram[]>(
+      tx.objectStore(STORES.EPG).index('channelKey').getAll(IDBKeyRange.only(channelKey))
+    );
+    return list.sort((a, b) => a.startMs - b.startMs);
+  },
+
+  async getReminders(): Promise<EpgReminder[]> {
+    const db = await openDatabase();
+    const tx = db.transaction(STORES.REMINDERS, 'readonly');
+    const list = await reqToPromise<EpgReminder[]>(tx.objectStore(STORES.REMINDERS).getAll());
+    return list.sort((a, b) => a.startMs - b.startMs);
+  },
+
+  async saveReminder(reminder: EpgReminder): Promise<void> {
+    const db = await openDatabase();
+    const tx = db.transaction(STORES.REMINDERS, 'readwrite');
+    tx.objectStore(STORES.REMINDERS).put(reminder);
+    await txDone(tx);
+  },
+
+  async deleteReminder(reminderId: string): Promise<void> {
+    const db = await openDatabase();
+    const tx = db.transaction(STORES.REMINDERS, 'readwrite');
+    tx.objectStore(STORES.REMINDERS).delete(reminderId);
+    await txDone(tx);
+  },
+
+  // Encrypted Backup Export & Restore
+  async exportBackupPayload(): Promise<BackupPayload> {
+    const [accounts, radioStations, favorites, settings] = await Promise.all([
+      this.getAccounts(),
+      this.getRadioStations(),
+      this.getFavorites(),
+      this.getSettings(),
+    ]);
+
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      accounts,
+      radioStations,
+      favorites,
+      settings,
+    };
+  },
+
+  async restoreBackupPayload(payload: BackupPayload): Promise<void> {
+    const db = await openDatabase();
+    const tx = db.transaction(
+      [STORES.ACCOUNTS, STORES.RADIO, STORES.FAVORITES, STORES.SETTINGS],
+      'readwrite'
+    );
+
+    const accStore = tx.objectStore(STORES.ACCOUNTS);
+    accStore.clear();
+    for (const acc of payload.accounts || []) {
+      accStore.put(acc);
+    }
+
+    if (Array.isArray(payload.radioStations) && payload.radioStations.length > 0) {
+      const radioStore = tx.objectStore(STORES.RADIO);
+      radioStore.clear();
+      for (const st of payload.radioStations) {
+        radioStore.put(st);
+      }
+    }
+
+    if (Array.isArray(payload.favorites)) {
+      const favStore = tx.objectStore(STORES.FAVORITES);
+      favStore.clear();
+      for (const fav of payload.favorites) {
+        favStore.put(fav);
+      }
+    }
+
+    if (payload.settings) {
+      tx.objectStore(STORES.SETTINGS).put({
+        ...DEFAULT_SETTINGS,
+        ...payload.settings,
+        id: 'singleton',
+      });
+    }
+
+    await txDone(tx);
+  },
+
   // Cache & Storage Management
   async clearMediaCache(): Promise<void> {
     const db = await openDatabase();
-    const tx = db.transaction([STORES.LIVE, STORES.MOVIES, STORES.SERIES, STORES.ACCOUNTS], 'readwrite');
+    const tx = db.transaction(
+      [STORES.LIVE, STORES.MOVIES, STORES.SERIES, STORES.EPG, STORES.ACCOUNTS],
+      'readwrite'
+    );
     tx.objectStore(STORES.LIVE).clear();
     tx.objectStore(STORES.MOVIES).clear();
     tx.objectStore(STORES.SERIES).clear();
+    tx.objectStore(STORES.EPG).clear();
 
-    // Reset cached counts on accounts while preserving accounts, radio stations, and favorites intact
+    // Preserve accounts, radio stations, reminders, settings, and favorites intact
     const accStore = tx.objectStore(STORES.ACCOUNTS);
     const accounts = await reqToPromise<AccountRecord[]>(accStore.getAll());
     for (const acc of accounts) {
@@ -389,6 +532,8 @@ export const iptvDb = {
         STORES.HISTORY,
         STORES.SETTINGS,
         STORES.RADIO,
+        STORES.EPG,
+        STORES.REMINDERS,
       ],
       'readwrite'
     );
@@ -400,6 +545,8 @@ export const iptvDb = {
     tx.objectStore(STORES.HISTORY).clear();
     tx.objectStore(STORES.SETTINGS).clear();
     tx.objectStore(STORES.RADIO).clear();
+    tx.objectStore(STORES.EPG).clear();
+    tx.objectStore(STORES.REMINDERS).clear();
     await txDone(tx);
   },
 
@@ -411,20 +558,23 @@ export const iptvDb = {
     seriesCount: number;
     historyCount: number;
     favoritesCount: number;
+    epgCount: number;
   }> {
     const db = await openDatabase();
     const tx = db.transaction(
-      [STORES.LIVE, STORES.MOVIES, STORES.SERIES, STORES.HISTORY, STORES.FAVORITES],
+      [STORES.LIVE, STORES.MOVIES, STORES.SERIES, STORES.HISTORY, STORES.FAVORITES, STORES.EPG],
       'readonly'
     );
 
-    const [liveCount, movieCount, seriesCount, historyCount, favoritesCount] = await Promise.all([
-      reqToPromise(tx.objectStore(STORES.LIVE).count()),
-      reqToPromise(tx.objectStore(STORES.MOVIES).count()),
-      reqToPromise(tx.objectStore(STORES.SERIES).count()),
-      reqToPromise(tx.objectStore(STORES.HISTORY).count()),
-      reqToPromise(tx.objectStore(STORES.FAVORITES).count()),
-    ]);
+    const [liveCount, movieCount, seriesCount, historyCount, favoritesCount, epgCount] =
+      await Promise.all([
+        reqToPromise(tx.objectStore(STORES.LIVE).count()),
+        reqToPromise(tx.objectStore(STORES.MOVIES).count()),
+        reqToPromise(tx.objectStore(STORES.SERIES).count()),
+        reqToPromise(tx.objectStore(STORES.HISTORY).count()),
+        reqToPromise(tx.objectStore(STORES.FAVORITES).count()),
+        reqToPromise(tx.objectStore(STORES.EPG).count()),
+      ]);
 
     let usageMb = 0;
     let quotaMb = 0;
@@ -435,11 +585,10 @@ export const iptvDb = {
         usageMb = (est.usage ?? 0) / (1024 * 1024);
         quotaMb = (est.quota ?? 0) / (1024 * 1024);
       } catch {
-        // Fallback estimate based on record count (~0.45KB avg per item)
-        usageMb = ((liveCount + movieCount + seriesCount) * 450) / (1024 * 1024);
+        usageMb = ((liveCount + movieCount + seriesCount + epgCount) * 450) / (1024 * 1024);
       }
     } else {
-      usageMb = ((liveCount + movieCount + seriesCount) * 450) / (1024 * 1024);
+      usageMb = ((liveCount + movieCount + seriesCount + epgCount) * 450) / (1024 * 1024);
     }
 
     return {
@@ -450,6 +599,7 @@ export const iptvDb = {
       seriesCount,
       historyCount,
       favoritesCount,
+      epgCount,
     };
   },
 };

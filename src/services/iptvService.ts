@@ -7,6 +7,7 @@ import type {
   SeriesItem,
   VodMovie,
 } from '../types/iptv';
+import { cleanMediaTitle } from '../utils/channelCleaner';
 import type { M3uWorkerResponse } from '../workers/m3uWorker';
 
 export function normalizeHostUrl(raw: string): string {
@@ -24,13 +25,19 @@ export function buildCloudflareWorkerUrl(workerBase: string, targetUrl: string):
   return `${base.replace(/\/+$/, '')}${separator}url=${encodeURIComponent(targetUrl)}`;
 }
 
+export interface MetadataHeaderOptions {
+  userAgent?: string;
+  referer?: string;
+}
+
 /**
- * Fetches text/JSON metadata ONLY (player_api.php, .m3u playlists).
- * Video streams (.m3u8, .ts, .mp4, .mkv) MUST NEVER call this function.
+ * Fetches text/JSON/XML metadata ONLY (player_api.php, .m3u playlists, xmltv.php).
+ * Video/audio streams (.m3u8, .ts, .mp4, .mkv, .mp3) MUST NEVER call this function.
  */
 export async function fetchMetadataText(
   targetUrl: string,
-  settings: AppSettings
+  settings: AppSettings,
+  headers?: MetadataHeaderOptions
 ): Promise<string> {
   const isHttpsPage =
     typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -45,8 +52,8 @@ export async function fetchMetadataText(
     return res.text();
   }
 
-  // Try direct browser fetch first if it won't violate HTTPS Mixed-Content policy
-  if (!(isHttpsPage && isHttpTarget)) {
+  // Try direct browser fetch first if it won't violate HTTPS Mixed-Content policy and no custom proxy headers required
+  if (!(isHttpsPage && isHttpTarget) && !headers?.userAgent && !headers?.referer) {
     try {
       const directRes = await fetch(targetUrl, {
         method: 'GET',
@@ -60,7 +67,11 @@ export async function fetchMetadataText(
     }
   }
 
-  const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+  const params = new URLSearchParams({ url: targetUrl });
+  if (headers?.userAgent?.trim()) params.set('ua', headers.userAgent.trim());
+  if (headers?.referer?.trim()) params.set('referer', headers.referer.trim());
+
+  const proxyUrl = `/api/proxy?${params.toString()}`;
   const proxyRes = await fetch(proxyUrl);
   if (!proxyRes.ok) {
     let reason = `HTTP ${proxyRes.status}`;
@@ -75,8 +86,12 @@ export async function fetchMetadataText(
   return proxyRes.text();
 }
 
-async function fetchMetadataJson<T>(url: string, settings: AppSettings): Promise<T> {
-  const text = await fetchMetadataText(url, settings);
+async function fetchMetadataJson<T>(
+  url: string,
+  settings: AppSettings,
+  headers?: MetadataHeaderOptions
+): Promise<T> {
+  const text = await fetchMetadataText(url, settings, headers);
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -94,12 +109,6 @@ interface XtreamAuthResponse {
     max_connections?: string | number;
     active_cons?: string | number;
   };
-  server_info?: {
-    url?: string;
-    port?: string;
-    https_port?: string;
-    server_protocol?: string;
-  };
 }
 
 interface XtreamCategory {
@@ -113,6 +122,8 @@ interface XtreamLiveRaw {
   stream_icon?: string;
   epg_channel_id?: string;
   category_id?: string;
+  tv_archive?: number | string;
+  tv_archive_duration?: number | string;
 }
 
 interface XtreamVodRaw {
@@ -122,7 +133,6 @@ interface XtreamVodRaw {
   rating?: string | number;
   category_id?: string;
   container_extension?: string;
-  added?: string;
 }
 
 interface XtreamSeriesRaw {
@@ -141,11 +151,12 @@ export async function authenticateXtream(
   hostInput: string,
   username: string,
   password: string,
-  settings: AppSettings
+  settings: AppSettings,
+  headers?: MetadataHeaderOptions
 ) {
   const host = normalizeHostUrl(hostInput);
   const url = `${host}/player_api.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
-  const data = await fetchMetadataJson<XtreamAuthResponse>(url, settings);
+  const data = await fetchMetadataJson<XtreamAuthResponse>(url, settings, headers);
 
   if (!data.user_info || String(data.user_info.auth) === '0') {
     throw new Error('بيانات تسجيل الدخول غير صحيحة أو الحساب مرفوض من الخادم');
@@ -177,13 +188,24 @@ export async function syncXtreamAccount(
     throw new Error('بيانات خادم Xtream غير مكتملة');
   }
 
+  const headers: MetadataHeaderOptions = {
+    userAgent: account.customUserAgent,
+    referer: account.customReferer,
+  };
+
   const host = normalizeHostUrl(account.host);
   const user = encodeURIComponent(account.username);
   const pass = encodeURIComponent(account.password);
   const baseApi = `${host}/player_api.php?username=${user}&password=${pass}`;
 
   onProgress?.('جاري التحقق من بيانات الاشتراك وتاريخ الانتهاء...');
-  const authInfo = await authenticateXtream(host, account.username, account.password, settings);
+  const authInfo = await authenticateXtream(
+    host,
+    account.username,
+    account.password,
+    settings,
+    headers
+  );
 
   onProgress?.('جاري تحميل الأقسام والقنوات والأفلام والمسلسلات...');
   const [
@@ -194,12 +216,12 @@ export async function syncXtreamAccount(
     seriesCats,
     seriesRaw,
   ] = await Promise.all([
-    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_live_categories`, settings).catch(() => []),
-    fetchMetadataJson<XtreamLiveRaw[]>(`${baseApi}&action=get_live_streams`, settings).catch(() => []),
-    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_vod_categories`, settings).catch(() => []),
-    fetchMetadataJson<XtreamVodRaw[]>(`${baseApi}&action=get_vod_streams`, settings).catch(() => []),
-    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_series_categories`, settings).catch(() => []),
-    fetchMetadataJson<XtreamSeriesRaw[]>(`${baseApi}&action=get_series`, settings).catch(() => []),
+    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_live_categories`, settings, headers).catch(() => []),
+    fetchMetadataJson<XtreamLiveRaw[]>(`${baseApi}&action=get_live_streams`, settings, headers).catch(() => []),
+    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_vod_categories`, settings, headers).catch(() => []),
+    fetchMetadataJson<XtreamVodRaw[]>(`${baseApi}&action=get_vod_streams`, settings, headers).catch(() => []),
+    fetchMetadataJson<XtreamCategory[]>(`${baseApi}&action=get_series_categories`, settings, headers).catch(() => []),
+    fetchMetadataJson<XtreamSeriesRaw[]>(`${baseApi}&action=get_series`, settings, headers).catch(() => []),
   ]);
 
   onProgress?.('جاري تنظيم البيانات وتخزينها محلياً في IndexedDB...');
@@ -217,17 +239,26 @@ export async function syncXtreamAccount(
   const live: LiveChannel[] = (Array.isArray(liveStreams) ? liveStreams : []).map((item) => {
     const sid = String(item.stream_id);
     const catId = String(item.category_id || '0');
+    const rawName = item.name || `Channel ${sid}`;
+    const archiveDays = Number(item.tv_archive_duration || 0);
+    const hasCatchup = String(item.tv_archive) === '1' || archiveDays > 0;
     return {
       id: `${account.id}:live:${sid}`,
       accountId: account.id,
+      accountName: account.name,
       streamId: sid,
-      name: item.name || `Channel ${sid}`,
+      name: rawName,
+      cleanName: cleanMediaTitle(rawName),
       categoryId: catId,
       categoryName: liveCatMap.get(catId) || 'قنوات عامة',
       logo: item.stream_icon || '',
       streamUrl: `${host}/live/${user}/${pass}/${sid}.m3u8`,
       fallbackTsUrl: `${host}/live/${user}/${pass}/${sid}.ts`,
       tvgId: item.epg_channel_id || '',
+      hasCatchup,
+      catchupDays: archiveDays > 0 ? archiveDays : hasCatchup ? 3 : 0,
+      customUserAgent: account.customUserAgent,
+      customReferer: account.customReferer,
     };
   });
 
@@ -235,12 +266,15 @@ export async function syncXtreamAccount(
     const sid = String(item.stream_id);
     const catId = String(item.category_id || '0');
     const ext = item.container_extension || 'mp4';
-    const yearMatch = (item.name || '').match(/\b(19\d{2}|20\d{2})\b/);
+    const rawName = item.name || `Movie ${sid}`;
+    const yearMatch = rawName.match(/\b(19\d{2}|20\d{2})\b/);
     return {
       id: `${account.id}:movie:${sid}`,
       accountId: account.id,
+      accountName: account.name,
       streamId: sid,
-      name: item.name || `Movie ${sid}`,
+      name: rawName,
+      cleanName: cleanMediaTitle(rawName),
       categoryId: catId,
       categoryName: vodCatMap.get(catId) || 'أفلام عامة',
       poster: item.stream_icon || '',
@@ -254,12 +288,15 @@ export async function syncXtreamAccount(
   const series: SeriesItem[] = (Array.isArray(seriesRaw) ? seriesRaw : []).map((item) => {
     const sid = String(item.series_id);
     const catId = String(item.category_id || '0');
-    const yearMatch = (item.releaseDate || item.name || '').match(/\b(19\d{2}|20\d{2})\b/);
+    const rawName = item.name || `Series ${sid}`;
+    const yearMatch = (item.releaseDate || rawName).match(/\b(19\d{2}|20\d{2})\b/);
     return {
       id: `${account.id}:series:${sid}`,
       accountId: account.id,
+      accountName: account.name,
       seriesId: sid,
-      name: item.name || `Series ${sid}`,
+      name: rawName,
+      cleanName: cleanMediaTitle(rawName),
       categoryId: catId,
       categoryName: seriesCatMap.get(catId) || 'مسلسلات عامة',
       poster: item.cover || '',
@@ -314,7 +351,10 @@ export async function fetchXtreamVodDetails(
         cast?: string;
         movie_image?: string;
       };
-    }>(url, settings);
+    }>(url, settings, {
+      userAgent: account.customUserAgent,
+      referer: account.customReferer,
+    });
 
     if (!res?.info) return movie;
     const enriched: VodMovie = {
@@ -373,7 +413,10 @@ export async function fetchXtreamSeriesDetails(
         };
       }>
     >;
-  }>(url, settings);
+  }>(url, settings, {
+    userAgent: account.customUserAgent,
+    referer: account.customReferer,
+  });
 
   const seasons: Record<string, SeriesEpisode[]> = {};
   if (res.episodes && typeof res.episodes === 'object') {
@@ -418,7 +461,8 @@ export async function fetchXtreamSeriesDetails(
 export function parseM3uInWorker(
   accountId: string,
   content: string,
-  onProgress?: (processed: number) => void
+  onProgress?: (processed: number) => void,
+  accountMeta?: { accountName?: string; customUserAgent?: string; customReferer?: string }
 ): Promise<{ live: LiveChannel[]; movies: VodMovie[]; series: SeriesItem[] }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('../workers/m3uWorker.ts', import.meta.url), {
@@ -431,7 +475,24 @@ export function parseM3uInWorker(
         onProgress?.(msg.processed);
       } else if (msg.type === 'done') {
         worker.terminate();
-        resolve({ live: msg.live, movies: msg.movies, series: msg.series });
+        const live = msg.live.map((c) => ({
+          ...c,
+          accountName: accountMeta?.accountName,
+          cleanName: c.cleanName || cleanMediaTitle(c.name),
+          customUserAgent: accountMeta?.customUserAgent,
+          customReferer: accountMeta?.customReferer,
+        }));
+        const movies = msg.movies.map((m) => ({
+          ...m,
+          accountName: accountMeta?.accountName,
+          cleanName: m.cleanName || cleanMediaTitle(m.name),
+        }));
+        const series = msg.series.map((s) => ({
+          ...s,
+          accountName: accountMeta?.accountName,
+          cleanName: s.cleanName || cleanMediaTitle(s.name),
+        }));
+        resolve({ live, movies, series });
       } else if (msg.type === 'error') {
         worker.terminate();
         reject(new Error(msg.message));
@@ -459,7 +520,10 @@ export async function syncM3uAccount(
       throw new Error('يرجى إدخال رابط M3U أو رفع ملف قائمة التشغيل');
     }
     onProgress?.('جاري تحميل قائمة M3U النصية...');
-    content = await fetchMetadataText(account.m3uUrl, settings);
+    content = await fetchMetadataText(account.m3uUrl, settings, {
+      userAgent: account.customUserAgent,
+      referer: account.customReferer,
+    });
   }
 
   if (!content.trim().startsWith('#EXTM3U') && !content.includes('#EXTINF')) {
@@ -467,9 +531,18 @@ export async function syncM3uAccount(
   }
 
   onProgress?.('جاري تحليل القنوات في الخلفية (Web Worker)...');
-  const parsed = await parseM3uInWorker(account.id, content, (count) => {
-    onProgress?.(`تم تحليل ${count.toLocaleString('en-US')} عنصر في الخلفية...`);
-  });
+  const parsed = await parseM3uInWorker(
+    account.id,
+    content,
+    (count) => {
+      onProgress?.(`تم تحليل ${count.toLocaleString('en-US')} عنصر في الخلفية...`);
+    },
+    {
+      accountName: account.name,
+      customUserAgent: account.customUserAgent,
+      customReferer: account.customReferer,
+    }
+  );
 
   onProgress?.('جاري حفظ القائمة في قاعدة البيانات المحلية IndexedDB...');
   await iptvDb.replaceAccountMedia(account.id, parsed.live, parsed.movies, parsed.series);
@@ -485,4 +558,43 @@ export async function syncM3uAccount(
 
   await iptvDb.saveAccount(updatedAccount);
   return updatedAccount;
+}
+
+const BACKGROUND_SYNC_INTERVAL_MS = 20 * 60 * 1000; // 20 minutes
+
+/**
+ * Silent non-blocking background refresh for accounts older than 20 minutes.
+ */
+export async function runSilentBackgroundSync(
+  accounts: AccountRecord[],
+  settings: AppSettings,
+  onAccountUpdated: () => Promise<void>
+): Promise<void> {
+  if (!settings.silentBackgroundSync) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+  const now = Date.now();
+  const staleAccounts = accounts.filter((acc) => {
+    const canRemoteSync =
+      (acc.type === 'xtream' && acc.host && acc.username && acc.password) ||
+      (acc.type === 'm3u' && acc.m3uUrl);
+    if (!canRemoteSync) return false;
+    const age = now - (acc.lastSyncedAt ?? 0);
+    return age > BACKGROUND_SYNC_INTERVAL_MS;
+  });
+
+  if (staleAccounts.length === 0) return;
+
+  for (const acc of staleAccounts) {
+    try {
+      if (acc.type === 'xtream') {
+        await syncXtreamAccount(acc, settings);
+      } else {
+        await syncM3uAccount(acc, settings);
+      }
+      await onAccountUpdated();
+    } catch {
+      // Silent background sync swallows network hiccups without disturbing the user
+    }
+  }
 }

@@ -9,6 +9,7 @@ import {
   Clock,
   Calendar,
   Settings,
+  Lock,
 } from 'lucide-react';
 import type {
   AccountRecord,
@@ -23,6 +24,7 @@ import { formatDurationSeconds } from '../utils/dateUtils';
 
 interface MoviesScreenProps {
   movies: VodMovie[];
+  accounts?: AccountRecord[];
   favoriteIds: Set<string>;
   watchHistory: WatchHistoryItem[];
   activeAccount: AccountRecord | null;
@@ -30,12 +32,16 @@ interface MoviesScreenProps {
   onToggleFavorite: (itemId: string) => void;
   onPlaySession: (session: PlayerSession) => void;
   onGoToSettings: () => void;
+  onRequestUnlock?: (onSuccess: () => void) => void;
+  unlockedCategories?: Set<string>;
+  onMarkCategoryUnlocked?: (catName: string) => void;
   initialMovie?: VodMovie | null;
   onClearInitialMovie?: () => void;
 }
 
 export const MoviesScreen: React.FC<MoviesScreenProps> = ({
   movies,
+  accounts,
   favoriteIds,
   watchHistory,
   activeAccount,
@@ -43,6 +49,9 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
   onToggleFavorite,
   onPlaySession,
   onGoToSettings,
+  onRequestUnlock,
+  unlockedCategories,
+  onMarkCategoryUnlocked,
   initialMovie,
   onClearInitialMovie,
 }) => {
@@ -94,21 +103,49 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
     return map;
   }, [watchHistory]);
 
+  const catPrefs = settings.categoryPreferences || {};
+
   const categories = useMemo(() => {
     const set = new Set<string>();
-    for (const m of movies) set.add(m.categoryName);
-    return Array.from(set);
-  }, [movies]);
+    for (const m of movies) {
+      if (catPrefs[m.categoryName]?.hidden) continue;
+      set.add(m.categoryName);
+    }
+    return Array.from(set).sort(
+      (a, b) => (catPrefs[a]?.order ?? Number.MAX_SAFE_INTEGER) - (catPrefs[b]?.order ?? Number.MAX_SAFE_INTEGER)
+    );
+  }, [movies, catPrefs]);
 
   const filteredMovies = useMemo(() => {
     return movies.filter((m) => {
+      const pref = catPrefs[m.categoryName];
+      if (pref?.hidden) return false;
+      if (pref?.locked && settings.pinHash && !unlockedCategories?.has(m.categoryName)) {
+        return false;
+      }
       if (filterMode === 'favorites' && !favoriteIds.has(m.id)) return false;
       if (filterMode === 'continue' && !historyMap.has(m.id)) return false;
       if (selectedCategory !== 'ALL' && m.categoryName !== selectedCategory) return false;
-      if (debouncedSearch && !m.name.toLowerCase().includes(debouncedSearch)) return false;
+      if (debouncedSearch) {
+        const clean = (settings.autoCleanNames ? m.cleanName || m.name : m.name).toLowerCase();
+        if (!clean.includes(debouncedSearch) && !m.name.toLowerCase().includes(debouncedSearch)) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [movies, filterMode, favoriteIds, historyMap, selectedCategory, debouncedSearch]);
+  }, [
+    movies,
+    catPrefs,
+    settings.pinHash,
+    settings.autoCleanNames,
+    unlockedCategories,
+    filterMode,
+    favoriteIds,
+    historyMap,
+    selectedCategory,
+    debouncedSearch,
+  ]);
 
   const rowCount = Math.ceil(filteredMovies.length / cols);
 
@@ -121,10 +158,11 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
 
   const openMovieDetail = async (movie: VodMovie) => {
     setSelectedMovie(movie);
-    if (activeAccount?.type === 'xtream' && !movie.plot) {
+    const ownerAccount = accounts?.find((a) => a.id === movie.accountId) ?? activeAccount;
+    if (ownerAccount?.type === 'xtream' && !movie.plot) {
       setLoadingDetails(true);
       try {
-        const enriched = await fetchXtreamVodDetails(activeAccount, movie, settings);
+        const enriched = await fetchXtreamVodDetails(ownerAccount, movie, settings);
         setSelectedMovie(enriched);
       } finally {
         setLoadingDetails(false);
@@ -226,20 +264,33 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
         >
           جميع التصنيفات
         </button>
-        {categories.map((cat) => (
-          <button
-            key={cat}
-            type="button"
-            onClick={() => setSelectedCategory(cat)}
-            className={`min-h-[40px] px-3.5 rounded-xl text-xs whitespace-nowrap cursor-pointer ${
-              selectedCategory === cat
-                ? 'bg-sky-500/20 text-sky-300 border border-sky-400/50 font-semibold'
-                : 'bg-slate-900/70 text-slate-300 border border-slate-800 hover:border-slate-700'
-            }`}
-          >
-            {cat}
-          </button>
-        ))}
+        {categories.map((cat) => {
+          const isLocked = Boolean(catPrefs[cat]?.locked && settings.pinHash && !unlockedCategories?.has(cat));
+          return (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => {
+                if (isLocked && onRequestUnlock) {
+                  onRequestUnlock(() => {
+                    onMarkCategoryUnlocked?.(cat);
+                    setSelectedCategory(cat);
+                  });
+                  return;
+                }
+                setSelectedCategory(cat);
+              }}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                selectedCategory === cat
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-400/50 font-semibold'
+                  : 'bg-slate-900/70 text-slate-300 border border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              {isLocked && <Lock className="w-3 h-3 text-amber-400" />}
+              <span>{cat}</span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Virtualized Poster Grid */}
@@ -311,7 +362,7 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
                           </div>
                           <div className="p-2.5 shrink-0">
                             <h3 className="text-xs sm:text-sm font-semibold text-white truncate">
-                              {movie.name}
+                              {settings.autoCleanNames ? movie.cleanName || movie.name : movie.name}
                             </h3>
                             <p className="text-[11px] text-slate-400 truncate mt-0.5">
                               {movie.categoryName}
@@ -360,7 +411,9 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <h2 className="font-display text-lg sm:text-2xl font-bold text-white">
-                      {selectedMovie.name}
+                      {settings.autoCleanNames
+                        ? selectedMovie.cleanName || selectedMovie.name
+                        : selectedMovie.name}
                     </h2>
                     <button
                       type="button"
@@ -418,11 +471,14 @@ export const MoviesScreen: React.FC<MoviesScreenProps> = ({
                           ? activeMovieHistory.positionSeconds
                           : 0;
                       onPlaySession({
-                        title: selectedMovie.name,
+                        title: settings.autoCleanNames
+                          ? selectedMovie.cleanName || selectedMovie.name
+                          : selectedMovie.name,
                         subtitle: selectedMovie.categoryName,
                         streamUrl: selectedMovie.streamUrl,
                         mediaType: 'movie',
                         itemId: selectedMovie.id,
+                        accountId: selectedMovie.accountId,
                         poster: selectedMovie.poster,
                         resumeSeconds: resumeSec,
                       });

@@ -185,6 +185,23 @@ export default async function handler(req: ProxyIncomingMessage, res: ServerResp
     let upstreamResponse: Response | null = null;
 
     // Follow redirects manually (max 3) so every hop is SSRF and media-extension validated
+    const reqUrlParsed = req.url ? new URL(req.url, 'http://localhost') : null;
+    const customUa =
+      (typeof req.query?.ua === 'string' ? req.query.ua : reqUrlParsed?.searchParams.get('ua')) ||
+      'NovaStream-IPTV-Metadata-Fetcher/1.0';
+    const customReferer =
+      typeof req.query?.referer === 'string'
+        ? req.query.referer
+        : reqUrlParsed?.searchParams.get('referer') || '';
+
+    const fetchHeaders: Record<string, string> = {
+      'User-Agent': customUa.slice(0, 256),
+      Accept: 'application/json, text/plain, application/xml, text/xml, audio/x-mpegurl, application/x-mpegurl, */*',
+    };
+    if (customReferer && /^https?:\/\//i.test(customReferer)) {
+      fetchHeaders.Referer = customReferer.slice(0, 512);
+    }
+
     for (let hop = 0; hop < 4; hop++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -194,10 +211,7 @@ export default async function handler(req: ProxyIncomingMessage, res: ServerResp
           method: 'GET',
           redirect: 'manual',
           signal: controller.signal,
-          headers: {
-            'User-Agent': 'NovaStream-IPTV-Metadata-Fetcher/1.0',
-            Accept: 'application/json, text/plain, audio/x-mpegurl, application/x-mpegurl, */*',
-          },
+          headers: fetchHeaders,
         });
 
         if (response.status >= 300 && response.status < 400) {
